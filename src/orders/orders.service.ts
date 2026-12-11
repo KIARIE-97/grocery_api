@@ -1,4 +1,5 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { UpdateOrderDto } from './dto/update-order.dto';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -31,11 +32,12 @@ export class OrdersService {
     private readonly locationRepository: Repository<Location>,
     private readonly ors: OrsGeocodingService,
     private readonly mailerService: AppMailerService,
+    private readonly configService: ConfigService,
   ) {}
 
-  async createOrder(createOrderDto: CreateOrderDto): Promise<Order> {
+  async createOrder(createOrderDto: CreateOrderDto, customerId: number): Promise<Order> {
     const customer = await this.userRepository.findOne({
-      where: { id: createOrderDto.customer_id },
+      where: { id: customerId },
     });
 
     if (!customer || customer.role !== 'customer') {
@@ -131,16 +133,28 @@ export class OrdersService {
     order.status = OStatus.OUT_FOR_DELIVERY;
     return await this.OrderRepository.save(order);
   }
-  async findAll() {
-    return this.OrderRepository.find({
-      relations: [
-        'products',
-        'customer',
-        'store',
-        'driver',
-        'delivery_address',
-      ],
-    });
+  async findAll(actor: { sub: number; role: Role }) {
+    const query = this.OrderRepository.createQueryBuilder('order')
+      .leftJoinAndSelect('order.products', 'products')
+      .leftJoinAndSelect('order.customer', 'customer')
+      .leftJoinAndSelect('order.store', 'store')
+      .leftJoinAndSelect('store.user', 'storeOwner')
+      .leftJoinAndSelect('order.driver', 'driver')
+      .leftJoinAndSelect('driver.user', 'driverUser')
+      .leftJoinAndSelect('order.delivery_address', 'delivery_address')
+      .leftJoinAndSelect('order.payment', 'payment');
+
+    if (actor.role === Role.CUSTOMER) {
+      query.andWhere('customer.id = :userId', { userId: actor.sub });
+    } else if (actor.role === Role.DRIVER) {
+      query.andWhere('(order.status = :ready OR driverUser.id = :userId)', {
+        ready: OStatus.READY,
+        userId: actor.sub,
+      });
+    } else if (actor.role === Role.STORE_OWNER) {
+      query.andWhere('storeOwner.id = :userId', { userId: actor.sub });
+    }
+    return query.orderBy('order.created_at', 'DESC').getMany();
   }
 
   async updateOrderStatus(
@@ -175,29 +189,32 @@ export class OrdersService {
     return await this.OrderRepository.save(order);
   }
 
-  async findOne(id: number) {
-    return await this.OrderRepository.findOne({
+  async findOne(id: number, actor: { sub: number; role: Role }) {
+    const order = await this.OrderRepository.findOne({
       where: { id },
       relations: [
         'products',
         'customer',
+        'store',
+        'store.user',
         'products.store',
         'products.categories',
         'driver',
+        'driver.user',
         'delivery_address',
         'payment',
       ],
-    })
-      .then((order) => {
-        if (!order) {
-          return `❌ No order found with id ${id}`;
-        }
-        return order;
-      })
-      .catch((error) => {
-        console.error('Error finding order:', error);
-        throw new Error(`Failed to find order with id ${id}`);
-      });
+    });
+    if (!order) throw new NotFoundException(`Order ${id} not found`);
+
+    const canView =
+      actor.role === Role.ADMIN ||
+      (actor.role === Role.CUSTOMER && order.customer?.id === actor.sub) ||
+      (actor.role === Role.STORE_OWNER && order.store?.user?.id === actor.sub) ||
+      (actor.role === Role.DRIVER &&
+        (order.driver?.user?.id === actor.sub || order.status === OStatus.READY));
+    if (!canView) throw new NotFoundException(`Order ${id} not found`);
+    return order;
   }
 
   private async calculateDeliveryFee(
@@ -266,14 +283,26 @@ export class OrdersService {
   // }
 
   // In your OrderService:
-  async update(id: number, updateOrderDto: UpdateOrderDto) {
+  async update(
+    id: number,
+    updateOrderDto: UpdateOrderDto,
+    actor: { sub: number; role: Role },
+  ) {
     const order = await this.OrderRepository.findOne({
       where: { id },
-      relations: ['store', 'store.location', 'delivery_address'],
+      relations: ['customer', 'store', 'store.user', 'store.location', 'delivery_address'],
     });
 
     if (!order) {
       throw new NotFoundException(`Order ${id} not found`);
+    }
+    const isAllowed =
+      actor.role === Role.ADMIN ||
+      (actor.role === Role.CUSTOMER && order.customer?.id === actor.sub) ||
+      (actor.role === Role.STORE_OWNER && order.store?.user?.id === actor.sub);
+    if (!isAllowed) throw new ForbiddenException('You cannot update this order');
+    if (updateOrderDto.store_id && actor.role !== Role.ADMIN) {
+      throw new ForbiddenException('Only an admin can change an order store');
     }
 
     // Store the original delivery address for comparison
@@ -286,6 +315,12 @@ export class OrdersService {
       });
       if (!location) {
         throw new NotFoundException('Delivery location not found');
+      }
+      if (
+        actor.role === Role.CUSTOMER &&
+        (location.ownerType !== 'user' || location.ownerId !== String(actor.sub))
+      ) {
+        throw new ForbiddenException('You can only deliver to one of your saved addresses');
       }
       order.delivery_address = { ...location } as any;
       delete updateOrderDto.delivery_address_id;
@@ -344,23 +379,32 @@ export class OrdersService {
     return this.OrderRepository.save(order);
   }
 
-  async remove(id: number, currentUser: User): Promise<any> {
+  async remove(
+    id: number,
+    currentUser: { sub: number; role: Role },
+  ): Promise<any> {
     const order = await this.OrderRepository.findOne({
       where: { id },
-      relations: ['user', 'driver'],
+      relations: ['customer', 'driver', 'driver.user'],
     });
 
     if (!order) {
       throw new NotFoundException('Order not found');
     }
 
-    const isAdmin = currentUser.role === 'admin';
-    const isCustomer = currentUser.role === 'customer'; // adjust as per your roles
-    const isDriver = currentUser.role === 'driver';
+    const isAdmin = currentUser.role === Role.ADMIN;
+    const isCustomer = currentUser.role === Role.CUSTOMER;
+    const isDriver = currentUser.role === Role.DRIVER;
+    if (!isAdmin && !isCustomer && !isDriver) {
+      throw new ForbiddenException('You cannot cancel this order');
+    }
+    if (order.status === OStatus.DELIVERED || order.status === OStatus.CANCELLED) {
+      throw new BadRequestException('This order can no longer be cancelled');
+    }
 
     // Customer can cancel own order only (before 24 hrs)
     if (isCustomer) {
-      const isOwner = order.customer.id === currentUser.id;
+      const isOwner = order.customer?.id === currentUser.sub;
       const cancelDeadline = new Date(order.delivery_schedule_at);
       cancelDeadline.setHours(cancelDeadline.getHours() - 24);
       const now = new Date();
@@ -377,7 +421,7 @@ export class OrdersService {
     }
 
     // Driver can cancel only their assigned order
-    if (isDriver && (!order.driver || order.driver.id !== currentUser.id)) {
+    if (isDriver && (!order.driver || order.driver.user?.id !== currentUser.sub)) {
       throw new ForbiddenException(
         'You can only cancel orders assigned to you',
       );
@@ -496,17 +540,29 @@ export class OrdersService {
     order.deliveryOtp = otp;
     await this.OrderRepository.save(order);
 
-    if (process.env.LOG_DELIVERY_OTP === 'true') {
-      console.info(`[TEST ONLY] Delivery OTP for ${order.order_id}: ${otp}`);
-      return {
-        success: true,
-        message: 'Delivery code logged in the local API terminal',
-      };
-    }
-
     if (!order.customer?.email) {
       throw new BadRequestException('Customer email is missing; cannot send delivery code');
     }
+
+    const demoEmailAllowlist = (this.configService.get<string>('DELIVERY_OTP_TEST_EMAILS') || '')
+      .split(',')
+      .map((email) => email.trim().toLowerCase())
+      .filter(Boolean);
+    const isAllowlistedDemoCustomer = demoEmailAllowlist.includes(
+      order.customer.email.trim().toLowerCase(),
+    );
+    const localDevLogging =
+      this.configService.get<string>('NODE_ENV') !== 'production' &&
+      this.configService.get<string>('LOG_DELIVERY_OTP') === 'true';
+
+    if (isAllowlistedDemoCustomer || localDevLogging) {
+      console.info(`[DEMO DELIVERY OTP] order=${order.order_id} recipient=${order.customer.email} code=${otp}`);
+      return {
+        success: true,
+        message: 'Delivery code logged to the API terminal for this test account',
+      };
+    }
+
     await this.mailerService.sendDeliveryOtpMail(
       order.customer.email,
       order.customer.full_name || 'Customer',

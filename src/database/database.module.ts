@@ -17,8 +17,10 @@ import { TypeOrmModule } from '@nestjs/typeorm';
           connectionTimeoutMillis: 10000,
           idleTimeoutMillis: 30000,
         },
-        synchronize: configService.getOrThrow<boolean>('PG_SYNC', true),
-        logging: configService.getOrThrow<boolean>('PG_LOGGING', false),
+        // Environment variables are strings. Default schema sync off so a
+        // missing production setting can never mutate the live schema.
+        synchronize: configService.get<string>('PG_SYNC') === 'false',
+        logging: configService.get<string>('PG_LOGGING') === 'false',
         entities: [__dirname + '/../**/*.entity.{js,ts}'],
 
         // host: configService.getOrThrow<string>('PG_HOST'),

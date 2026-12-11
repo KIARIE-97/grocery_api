@@ -8,8 +8,14 @@ async function bootstrap() {
   const app = await NestFactory.create(AppModule);
 
   
+  const configService = app.get(ConfigService);
+  const allowedOrigins = (configService.get<string>('CORS_ORIGINS') || 'http://localhost:3000')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+
   app.enableCors({
-    origin: '*',
+    origin: allowedOrigins,
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE',
     allowedHeaders: 'Content-Type, Accept, Authorization',
     credentials: true,
@@ -116,9 +122,10 @@ This API uses **JWT Bearer tokens** for secure authentication.
     customSiteTitle: 'Grocery Delivery API Documentation',
   });
   
-  const configService = app.get(ConfigService);
-  const PORT = configService.getOrThrow<number>('PORT');
-
-  await app.listen(PORT);
+  const port = Number(configService.getOrThrow<string>('PORT'));
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('PORT must be a valid TCP port number');
+  }
+  await app.listen(port, '0.0.0.0');
 }
 bootstrap();
