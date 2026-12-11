@@ -1,22 +1,24 @@
 import {
-  Controller,
-  Get,
-  Post,
   Body,
-  Patch,
-  Param,
+  Controller,
   Delete,
-  UseGuards,
+  Get,
+  Param,
+  Patch,
+  Post,
   Req,
+  UseGuards,
 } from '@nestjs/common';
-import { PaymentService } from './payment.service';
+import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { AuthenticatedRequest } from 'src/users/users.controller';
+import { Public } from 'src/auth/decorators/public.decorator';
+import { Role } from 'src/users/entities/user.entity';
+import { Roles } from 'src/auth/decorators/role.decorator';
+import { RolesGuard } from 'src/auth/guards/roles.guard';
 import { CreatePaymentDto } from './dto/create-payment.dto';
 import { UpdatePaymentDto } from './dto/update-payment.dto';
+import { PaymentService } from './payment.service';
 
-import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { RolesGuard } from 'src/auth/guards/roles.guard';
-import { Public } from 'src/auth/decorators/public.decorator';
-import { AuthenticatedRequest } from 'src/users/users.controller';
 @ApiTags('Payment')
 @UseGuards(RolesGuard)
 @ApiBearerAuth('access-token')
@@ -24,17 +26,37 @@ import { AuthenticatedRequest } from 'src/users/users.controller';
 export class PaymentController {
   constructor(private readonly paymentService: PaymentService) {}
 
+  @Roles(Role.CUSTOMER)
   @Post('pay')
-  async payWithPhoneNumber(
+  payWithPhoneNumber(
     @Req() req: AuthenticatedRequest,
-    @Body() createPaymentDto:CreatePaymentDto,
+    @Body() dto: CreatePaymentDto,
   ) {
-    // userId from JWT
-    const userId = req.user && req.user.sub ? req.user.sub : null;
-    if (!userId) {
-      throw new Error('User not authenticated');
-    }
-    return this.paymentService.payWithPhoneNumber(userId, createPaymentDto);
+    return this.paymentService.payWithPhoneNumber(req.user.sub, dto);
+  }
+
+  @Roles(Role.CUSTOMER)
+  @Post('cash')
+  createCashOnDelivery(
+    @Req() req: AuthenticatedRequest,
+    @Body('orderId') orderId: string,
+  ) {
+    return this.paymentService.createCashOnDelivery(req.user.sub, orderId);
+  }
+
+  @Roles(Role.DRIVER)
+  @Patch('orders/:orderCode/cash-received')
+  markCashReceived(
+    @Param('orderCode') orderCode: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.paymentService.markCashReceived(orderCode, req.user.sub);
+  }
+
+  @Public()
+  @Post('mpesa/callback')
+  handleMpesaCallback(@Body() payload: any) {
+    return this.paymentService.handleMpesaCallback(payload);
   }
 
   @Get()
@@ -42,24 +64,23 @@ export class PaymentController {
     return this.paymentService.findAll();
   }
 
-   @Get('user/:userId')
-  async getPaymentsByUser(@Param('userId') userId: number) {
-    return this.paymentService.findPaymentsByUser(userId);
+  @Get('user/:userId')
+  getPaymentsByUser(@Param('userId') userId: string) {
+    return this.paymentService.findPaymentsByUser(Number(userId));
   }
-  
-  // Removed broken getMyProfile endpoint
+
   @Get(':id')
   findOne(@Param('id') id: string) {
-    return this.paymentService.findOne(+id);
+    return this.paymentService.findOne(Number(id));
   }
 
   @Patch(':id')
   update(@Param('id') id: string, @Body() updatePaymentDto: UpdatePaymentDto) {
-    return this.paymentService.update(+id, updatePaymentDto);
+    return this.paymentService.update(Number(id), updatePaymentDto);
   }
 
   @Delete(':id')
   remove(@Param('id') id: string) {
-    return this.paymentService.remove(+id);
+    return this.paymentService.remove(Number(id));
   }
 }

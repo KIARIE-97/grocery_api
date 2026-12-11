@@ -23,14 +23,16 @@ export class OrdersController {
     return this.ordersService.createOrder(createOrderDto);
   }
 
+  @Roles(Role.DRIVER)
   @Post('delivery-otp/generate')
-  async generateOtp(@Body('orderId') orderId: string) {
-    return this.ordersService.generateDeliveryOtp(orderId);
+  async generateOtp(@Body('orderId') orderId: string, @Req() req) {
+    return this.ordersService.generateDeliveryOtp(orderId, req.user.sub);
   }
 
+  @Roles(Role.DRIVER)
   @Post('delivery-otp/verify')
-  async verifyOtp(@Body('orderId') orderId: string, @Body('otp') otp: string) {
-    return this.ordersService.verifyDeliveryOtp(orderId, otp);
+  async verifyOtp(@Body('orderId') orderId: string, @Body('otp') otp: string, @Req() req) {
+    return this.ordersService.verifyDeliveryOtp(orderId, otp, req.user.sub);
   }
 
   // @Roles(Role.ADMIN, Role.STORE_OWNER)
@@ -47,11 +49,12 @@ export class OrdersController {
     return this.ordersService.findOne(+id);
   }
 
-  @Roles(Role.STORE_OWNER, Role.DRIVER)
+  @Roles(Role.ADMIN, Role.STORE_OWNER)
   @Patch(':orderId/status')
   async updateOrderStatus(
     @Param('orderId') orderId: string,
     @Body() updateStatusDto: UpdateStatusDto,
+    @Req() req,
   ) {
     console.log(
       `Updating order status for order_id: ${orderId} to ${updateStatusDto.status}`,
@@ -59,6 +62,7 @@ export class OrdersController {
     return this.ordersService.updateOrderStatus(
       orderId,
       updateStatusDto.status,
+      req.user,
     );
   }
 
@@ -71,13 +75,14 @@ export class OrdersController {
     return this.ordersService.assignStore(orderId, storeId);
   }
 
-  @Roles(Role.ADMIN, Role.STORE_OWNER, Role.DRIVER, Role.CUSTOMER)
+  @Roles(Role.ADMIN, Role.DRIVER)
   @Patch(':orderId/assign-driver/:driverId')
   async assignDriver(
     @Param('orderId') orderId: string,
     @Param('driverId', ParseIntPipe) driverId: number,
+    @Req() req,
   ) {
-    return this.ordersService.assignDriver(orderId, driverId);
+    return this.ordersService.assignDriver(orderId, driverId, req.user);
   }
 
   @Roles(Role.ADMIN, Role.STORE_OWNER, Role.CUSTOMER)
