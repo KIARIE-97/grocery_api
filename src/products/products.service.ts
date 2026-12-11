@@ -122,6 +122,25 @@ export class ProductsService {
     const savedProduct = await this.productRepository.save(newProduct);
     return savedProduct;
   }
+  async searchAvailableProducts(searchTerm: string): Promise<Product[]> {
+    const normalizedTerm = searchTerm.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (normalizedTerm.length < 2) return [];
+
+    return this.productRepository
+      .createQueryBuilder('product')
+      .where('product.is_available = :available', { available: true })
+      .andWhere('(product.stock IS NULL OR product.stock > 0)')
+      .andWhere(
+        `(
+          regexp_replace(lower(product.product_name), '[^a-z0-9]', '', 'g') LIKE :term
+          OR regexp_replace(lower(coalesce(product.product_description, '')), '[^a-z0-9]', '', 'g') LIKE :term
+        )`,
+        { term: '%' + normalizedTerm + '%' },
+      )
+      .orderBy('product.product_name', 'ASC')
+      .take(5)
+      .getMany();
+  }
   async getProductsByCategories(categories: string[]) {
     return this.productRepository
       .createQueryBuilder('product')

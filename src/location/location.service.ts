@@ -18,7 +18,15 @@ export class LocationService {
     const { lat, lng } = await this.ors.geocodeAddress(fullLocation);
 
     const location = this.locationRepo.create({
-      ...dto,
+      ownerId: dto.ownerId,
+      ownerType: dto.ownerType,
+      label: dto.label,
+      addressLine1: dto.addressLine1,
+      city: dto.city,
+      state: dto.state,
+      postalCode: dto.postalCode,
+      country: dto.country,
+      isDefault: dto.isDefault ?? false,
       latitude: lat,
       longitude: lng,
     });

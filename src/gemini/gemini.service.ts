@@ -87,6 +87,9 @@ export class GeminiService {
         };
       }
 
+      if (this.isProductAvailabilityQuestion(prompt)) {
+        return await this.handleProductAvailabilityQuestion(prompt);
+      }
       // For unauthenticated users
       if (!userId) {
         const response = await this.genAI.models.generateContent({
@@ -134,6 +137,42 @@ export class GeminiService {
     }
   }
 
+  private isProductAvailabilityQuestion(prompt: string): boolean {
+    return /\b(?:do you have|have you got|do you sell|do you stock|is there|are there|can i get|can i buy)\b/i.test(
+      prompt,
+    ) || /\bavailable\??$/i.test(prompt.trim());
+  }
+
+  private async handleProductAvailabilityQuestion(
+    prompt: string,
+  ): Promise<GeminiResponseDto> {
+    const query = prompt
+      .replace(
+        /^(?:please\s+)?(?:do you have|have you got|do you sell|do you stock|is there|are there|can i get|can i buy)\s+(?:(?:any|a|an)\s+)?/i,
+        '',
+      )
+      .replace(/\s+(?:in stock|available)\s*\??$/i, '')
+      .replace(/[?!.]+$/g, '')
+      .trim();
+
+    const products = await this.productService.searchAvailableProducts(query);
+    if (products.length === 0) {
+      return {
+        text: 'I could not find any available products matching "' + query + '".',
+        products: [],
+      };
+    }
+
+    return {
+      text: 'Yes, I found ' + products.length + ' available product' +
+        (products.length === 1 ? '' : 's') + ' matching "' + query + '".',
+      products: products.map((product) => ({
+        id: product.id,
+        name: product.product_name,
+        imageUrl: product.product_image,
+      })),
+    };
+  }
   private isPreferenceQuestion(prompt: string): boolean {
     const preferenceKeywords = [
       'preference',

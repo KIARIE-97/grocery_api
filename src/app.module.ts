@@ -84,10 +84,10 @@ import { SupplierModule } from './supplier/supplier.module';
       provide: APP_GUARD,
       useClass: AtGuard, // Use AuthModule to provide global authentication guard
     },
-    {
-      provide: APP_INTERCEPTOR,
-      useClass: CacheInterceptor, // Global cache interceptor
-    },
+    // {
+    //   provide: APP_INTERCEPTOR,
+    //   useClass: CacheInterceptor, // Global cache interceptor
+    // },
   ],
 })
 export class AppModule {}
