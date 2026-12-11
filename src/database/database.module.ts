@@ -13,6 +13,10 @@ import { TypeOrmModule } from '@nestjs/typeorm';
         ssl: {
           rejectUnauthorized: false,
         },
+        extra: {
+          connectionTimeoutMillis: 10000,
+          idleTimeoutMillis: 30000,
+        },
         synchronize: configService.getOrThrow<boolean>('PG_SYNC', true),
         logging: configService.getOrThrow<boolean>('PG_LOGGING', false),
         entities: [__dirname + '/../**/*.entity.{js,ts}'],
