@@ -2,7 +2,6 @@ import { Controller, Get, Post, Body, Patch, Param, Delete, ParseIntPipe, Req, U
 import { OrdersService } from './orders.service';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { UpdateOrderDto, UpdateStatusDto } from './dto/update-order.dto';
-import { Public } from 'src/auth/decorators/public.decorator';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { RolesGuard } from 'src/auth/guards/roles.guard';
 import { Roles } from 'src/auth/decorators/role.decorator';
@@ -16,11 +15,10 @@ import { Role } from 'src/users/entities/user.entity';
 export class OrdersController {
   constructor(private readonly ordersService: OrdersService) {}
 
-  // @Roles(Role.ADMIN, Role.STORE_OWNER, Role.CUSTOMER)
-  @Public()
+  @Roles(Role.CUSTOMER)
   @Post()
-  create(@Body() createOrderDto: CreateOrderDto) {
-    return this.ordersService.createOrder(createOrderDto);
+  create(@Body() createOrderDto: CreateOrderDto, @Req() req) {
+    return this.ordersService.createOrder(createOrderDto, req.user.sub);
   }
 
   @Roles(Role.DRIVER)
@@ -35,18 +33,16 @@ export class OrdersController {
     return this.ordersService.verifyDeliveryOtp(orderId, otp, req.user.sub);
   }
 
-  // @Roles(Role.ADMIN, Role.STORE_OWNER)
-  @Public()
+  @Roles(Role.ADMIN, Role.STORE_OWNER, Role.DRIVER, Role.CUSTOMER)
   @Get()
-  findAll() {
-    return this.ordersService.findAll();
+  findAll(@Req() req) {
+    return this.ordersService.findAll(req.user);
   }
 
-  // @Roles(Role.ADMIN, Role.STORE_OWNER, Role.CUSTOMER)
-  @Public()
+  @Roles(Role.ADMIN, Role.STORE_OWNER, Role.DRIVER, Role.CUSTOMER)
   @Get(':id')
-  findOne(@Param('id') id: string) {
-    return this.ordersService.findOne(+id);
+  findOne(@Param('id') id: string, @Req() req) {
+    return this.ordersService.findOne(+id, req.user);
   }
 
   @Roles(Role.ADMIN, Role.STORE_OWNER)
@@ -66,7 +62,7 @@ export class OrdersController {
     );
   }
 
-  @Roles(Role.ADMIN, Role.STORE_OWNER, Role.CUSTOMER)
+  @Roles(Role.ADMIN)
   @Patch(':orderId/assign-store/:storeId')
   async assignStore(
     @Param('orderId', ParseIntPipe) orderId: number,
@@ -90,11 +86,12 @@ export class OrdersController {
   update(
     @Param('id', ParseIntPipe) id: number,
     @Body() updateOrderDto: UpdateOrderDto,
+    @Req() req,
   ) {
-    return this.ordersService.update(id, updateOrderDto);
+    return this.ordersService.update(id, updateOrderDto, req.user);
   }
 
-  @Roles(Role.ADMIN, Role.STORE_OWNER, Role.CUSTOMER)
+  @Roles(Role.ADMIN, Role.DRIVER, Role.CUSTOMER)
   @Delete(':id')
   remove(@Param('id', ParseIntPipe) id: number, @Req() req) {
     return this.ordersService.remove(id, req.user);

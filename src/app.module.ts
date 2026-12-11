@@ -34,7 +34,7 @@ import { SupplierModule } from './supplier/supplier.module';
       inject: [ConfigService],
       isGlobal: true, // Makes cache available globally
       useFactory: (configService: ConfigService) => ({
-        ttl: configService.getOrThrow<number>('T_TTL'),
+        ttl: Number(configService.getOrThrow<string>('T_TTL')),
         stores: [createKeyv(configService.getOrThrow<string>('REDIS_URL'))],
       }),
     }),

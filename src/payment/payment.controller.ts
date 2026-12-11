@@ -6,6 +6,7 @@ import {
   Param,
   Patch,
   Post,
+  Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
@@ -55,30 +56,42 @@ export class PaymentController {
 
   @Public()
   @Post('mpesa/callback')
-  handleMpesaCallback(@Body() payload: any) {
-    return this.paymentService.handleMpesaCallback(payload);
+  handleMpesaCallback(@Body() payload: any, @Query('token') token: string) {
+    return this.paymentService.handleMpesaCallback(payload, token);
   }
 
+  @Roles(Role.ADMIN)
   @Get()
   findAll() {
     return this.paymentService.findAll();
   }
 
+  @Roles(Role.ADMIN, Role.CUSTOMER)
   @Get('user/:userId')
-  getPaymentsByUser(@Param('userId') userId: string) {
-    return this.paymentService.findPaymentsByUser(Number(userId));
+  getPaymentsByUser(
+    @Param('userId') userId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.paymentService.findPaymentsByUser(
+      Number(userId),
+      req.user.sub,
+      req.user.role,
+    );
   }
 
+  @Roles(Role.ADMIN)
   @Get(':id')
   findOne(@Param('id') id: string) {
     return this.paymentService.findOne(Number(id));
   }
 
+  @Roles(Role.ADMIN)
   @Patch(':id')
   update(@Param('id') id: string, @Body() updatePaymentDto: UpdatePaymentDto) {
     return this.paymentService.update(Number(id), updatePaymentDto);
   }
 
+  @Roles(Role.ADMIN)
   @Delete(':id')
   remove(@Param('id') id: string) {
     return this.paymentService.remove(Number(id));

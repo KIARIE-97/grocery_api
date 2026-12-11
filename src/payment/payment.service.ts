@@ -10,7 +10,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Driver } from 'src/drivers/entities/driver.entity';
 import { Order, OStatus, paymentMethod as OrderPaymentMethod } from 'src/orders/entities/order.entity';
-import { User } from 'src/users/entities/user.entity';
+import { Role, User } from 'src/users/entities/user.entity';
 import { CreatePaymentDto } from './dto/create-payment.dto';
 import { Payment, PaymentMethod, PaymentStatus } from './entities/payment.entity';
 import { getAccessToken, triggerStkPush } from './utils/mpesa.utils';
@@ -70,11 +70,17 @@ export class PaymentService {
     if (amount < 1) throw new BadRequestException('Order total must be greater than zero');
 
     const callbackUrl = this.configService.get<string>('MPESA_CALLBACK_URL');
-    if (!callbackUrl || !callbackUrl.startsWith('https://')) {
+    const callbackToken = this.configService.get<string>('MPESA_CALLBACK_TOKEN');
+    if (!callbackUrl || !callbackUrl.startsWith('https://') || !callbackToken) {
       throw new ServiceUnavailableException(
-        'Set MPESA_CALLBACK_URL to a public HTTPS callback endpoint',
+        'Set MPESA_CALLBACK_URL to a public HTTPS endpoint and MPESA_CALLBACK_TOKEN',
       );
     }
+    const callback = new URL(callbackUrl);
+    callback.searchParams.set('token', callbackToken);
+    const environment = this.configService.get<string>('MPESA_ENVIRONMENT') === 'production'
+      ? 'production'
+      : 'sandbox';
 
     const payment =
       order.payment ??
@@ -109,14 +115,15 @@ export class PaymentService {
         throw new ServiceUnavailableException('M-Pesa credentials are incomplete');
       }
 
-      const accessToken = await getAccessToken(consumerKey, consumerSecret);
+      const accessToken = await getAccessToken(consumerKey, consumerSecret, environment);
       const response = await triggerStkPush(
         phoneNumber,
         amount,
         accessToken,
         Number(shortcode),
         passkey,
-        callbackUrl,
+        callback.toString(),
+        environment,
       );
       if (String(response?.ResponseCode) !== '0') {
         throw new BadRequestException(
@@ -224,7 +231,11 @@ export class PaymentService {
     return { message: 'Cash recorded as received', paymentStatus: PaymentStatus.SUCCESS };
   }
 
-  async handleMpesaCallback(payload: any) {
+  async handleMpesaCallback(payload: any, callbackToken?: string) {
+    const expectedToken = this.configService.get<string>('MPESA_CALLBACK_TOKEN');
+    if (!expectedToken || callbackToken !== expectedToken) {
+      throw new ForbiddenException('Invalid M-Pesa callback token');
+    }
     const callback = payload?.Body?.stkCallback;
     const checkoutRequestId = callback?.CheckoutRequestID;
     if (!checkoutRequestId) {
@@ -252,6 +263,11 @@ export class PaymentService {
     if (resultCode === 0) {
       const items: Array<{ Name: string; Value?: string | number }> =
         callback.CallbackMetadata?.Item ?? [];
+      const callbackAmount = Number(items.find((item) => item.Name === 'Amount')?.Value);
+      if (!Number.isFinite(callbackAmount) || callbackAmount !== Number(payment.amount)) {
+        console.error('M-Pesa callback amount did not match payment:', payment.id);
+        return { ResultCode: 0, ResultDesc: 'Callback acknowledged' };
+      }
       const receipt = items.find((item) => item.Name === 'MpesaReceiptNumber')?.Value;
       payment.status = PaymentStatus.SUCCESS;
       payment.transactionId = receipt ? String(receipt) : null;
@@ -274,7 +290,10 @@ export class PaymentService {
     return this.paymentRepository.find({ relations: ['user', 'order'] });
   }
 
-  async findPaymentsByUser(userId: number) {
+  async findPaymentsByUser(userId: number, actorId: number, actorRole: Role) {
+    if (actorRole !== Role.ADMIN && userId !== actorId) {
+      throw new ForbiddenException('You can only view your own payment records');
+    }
     return this.paymentRepository.find({
       where: { user: { id: userId } },
       relations: ['user', 'order'],
