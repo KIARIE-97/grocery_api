@@ -41,9 +41,17 @@ export class Payment {
   @Column('decimal', { precision: 10, scale: 2 })
   amount: number;
 
-  @Column()
-  phone_number?: string;
+  @Column({ type: 'varchar', nullable: true })
+  phone_number?: string | null;
 
+  @Column({ type: 'text', nullable: true, unique: true })
+  checkoutRequestId?: string | null;
+
+  @Column({ type: 'text', nullable: true })
+  merchantRequestId?: string | null;
+
+  @Column({ type: 'text', nullable: true })
+  transactionId?: string | null;
   @Column({ type: 'enum', enum: PaymentMethod })
   method: PaymentMethod;
 

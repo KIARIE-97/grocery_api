@@ -69,12 +69,9 @@ export class OrdersService {
     const newOrder = this.OrderRepository.create({
       total_amount: createOrderDto.total_amount,
       tax_amount: createOrderDto.tax_amount,
-      status:
-        createOrderDto.payment_status === PaymentStatus.SUCCESS
-          ? OStatus.ACCEPTED
-          : OStatus.PENDING,
+      status: OStatus.PENDING,
       payment_method: createOrderDto.payment_method,
-      payment_status: createOrderDto.payment_status,
+      payment_status: PaymentStatus.PENDING,
       delivery_schedule_at: deliveryDateString,
       customer,
       products,
@@ -82,12 +79,6 @@ export class OrdersService {
     });
 
     const order = await this.OrderRepository.save(newOrder);
-
-    if (order.payment_status === PaymentStatus.SUCCESS) {
-      await this.decrementStock(
-        createOrderDto.product_ids.map((id: number) => ({ id, quantity: 1 })),
-      );
-    }
 
     return order;
   }
@@ -97,6 +88,9 @@ export class OrdersService {
       where: { id: Number(orderId) },
     });
     if (!order) throw new NotFoundException('Order not found');
+    if (order.payment_method === 'mpesa' && order.payment_status !== PaymentStatus.SUCCESS) {
+      throw new BadRequestException('M-Pesa payment must be confirmed before store preparation');
+    }
 
     const store = await this.storeRepository.findOne({
       where: { id: storeId },
@@ -108,7 +102,11 @@ export class OrdersService {
     return await this.OrderRepository.save(order);
   }
 
-  async assignDriver(orderId: string, driverId: number): Promise<Order> {
+  async assignDriver(
+    orderId: string,
+    driverId: number,
+    actor: { sub: number; role: Role },
+  ): Promise<Order> {
     const order = await this.OrderRepository.findOne({
       where: { order_id: orderId },
       relations: ['driver'],
@@ -122,7 +120,13 @@ export class OrdersService {
     if (!driver || driver.user.role !== 'driver') {
       throw new NotFoundException('Driver not found or is not a driver');
     }
+    if (actor.role === Role.DRIVER && driver.user.id !== actor.sub) {
+      throw new ForbiddenException('Drivers can only take an order for their own account');
+    }
 
+    if (order.status !== OStatus.READY) {
+      throw new BadRequestException('Order must be ready before a driver can take it');
+    }
     order.driver = driver;
     order.status = OStatus.OUT_FOR_DELIVERY;
     return await this.OrderRepository.save(order);
@@ -139,14 +143,34 @@ export class OrdersService {
     });
   }
 
-  async updateOrderStatus(orderId: string, newStatus: OStatus): Promise<Order> {
+  async updateOrderStatus(
+    orderId: string,
+    newStatus: OStatus,
+    actor: { sub: number; role: Role },
+  ): Promise<Order> {
     const order = await this.OrderRepository.findOne({
       where: { order_id: orderId },
+      relations: ['store', 'store.user'],
     });
     if (!order) {
       throw new NotFoundException('Order not found');
     }
 
+    if (actor.role === Role.STORE_OWNER && order.store?.user?.id !== actor.sub) {
+      throw new ForbiddenException('You can only update orders for your own store');
+    }
+    const nextStatus: Partial<Record<OStatus, OStatus>> = {
+      [OStatus.ACCEPTED]: OStatus.PREPARING,
+      [OStatus.PREPARING]: OStatus.READY,
+    };
+    if (nextStatus[order.status] !== newStatus) {
+      throw new BadRequestException(
+        `Order status can only move forward from ${order.status} to ${nextStatus[order.status] ?? 'a driver-managed status'}`,
+      );
+    }
+    if (order.payment_method === 'mpesa' && order.payment_status !== PaymentStatus.SUCCESS) {
+      throw new BadRequestException('M-Pesa payment must be confirmed before this order can advance');
+    }
     order.status = newStatus;
     return await this.OrderRepository.save(order);
   }
@@ -245,7 +269,7 @@ export class OrdersService {
   async update(id: number, updateOrderDto: UpdateOrderDto) {
     const order = await this.OrderRepository.findOne({
       where: { id },
-      relations: ['store', 'delivery_address'], // Ensure these relations are loaded
+      relations: ['store', 'store.location', 'delivery_address'],
     });
 
     if (!order) {
@@ -270,6 +294,7 @@ export class OrdersService {
     if (updateOrderDto.store_id) {
       const store = await this.storeRepository.findOne({
         where: { id: Number(updateOrderDto.store_id) },
+        relations: ['location'],
       });
       if (!store) {
         throw new NotFoundException('Store not found');
@@ -300,16 +325,21 @@ export class OrdersService {
     // order.delivery_fee = 0; // Default value
     // }
     // }
-    if (order.store && order.delivery_address) {
+    if (order.store?.location?.addressLine1 && order.delivery_address?.addressLine1) {
       order.delivery_fee = await this.calculateDeliveryFee(
         order.store.location.addressLine1,
         order.delivery_address.addressLine1,
       );
     }
-    console.log('order', order);
-    console.log('store', order.store);
-    // Merge other updates
-    this.OrderRepository.merge(order, updateOrderDto);
+    // Checkout may update delivery details only. Payment and status are changed
+    // by the payment provider callback and guarded delivery actions.
+    if (updateOrderDto.delivery_schedule_at) {
+      const scheduled = new Date(updateOrderDto.delivery_schedule_at);
+      if (Number.isNaN(scheduled.getTime())) {
+        throw new BadRequestException('Invalid delivery schedule date');
+      }
+      order.delivery_schedule_at = scheduled.toISOString().split('T')[0];
+    }
 
     return this.OrderRepository.save(order);
   }
@@ -434,11 +464,11 @@ export class OrdersService {
     }
   }
 
-  async generateDeliveryOtp(orderId: string) {
+  async generateDeliveryOtp(orderId: string, userId: number) {
     // Find the order with user relations
     const order = await this.OrderRepository.findOne({
       where: { order_id: orderId },
-      relations: ['customer'],
+      relations: ['customer', 'driver', 'driver.user'],
     });
 
     if (!order) {
@@ -447,6 +477,12 @@ export class OrdersService {
 
     if (order.status !== 'out_for_delivery') {
       throw new Error('Order is not out for delivery');
+    }
+    if (!order.driver || order.driver.user?.id !== userId) {
+      throw new ForbiddenException('This order is not assigned to you');
+    }
+    if (order.payment_status !== PaymentStatus.SUCCESS) {
+      throw new BadRequestException('Payment must be confirmed before delivery');
     }
 
     // Generate OTP (6-digit numeric)
@@ -460,22 +496,44 @@ export class OrdersService {
     order.deliveryOtp = otp;
     await this.OrderRepository.save(order);
 
-    // Return the OTP directly instead of emailing it
+    if (process.env.LOG_DELIVERY_OTP === 'true') {
+      console.info(`[TEST ONLY] Delivery OTP for ${order.order_id}: ${otp}`);
+      return {
+        success: true,
+        message: 'Delivery code logged in the local API terminal',
+      };
+    }
+
+    if (!order.customer?.email) {
+      throw new BadRequestException('Customer email is missing; cannot send delivery code');
+    }
+    await this.mailerService.sendDeliveryOtpMail(
+      order.customer.email,
+      order.customer.full_name || 'Customer',
+      otp,
+      order.order_id,
+    );
     return {
       success: true,
-      message: 'OTP generated successfully',
-      otp: otp, // Include the OTP in the response
+      message: 'Delivery code sent to the customer',
     };
   }
-  async verifyDeliveryOtp(orderId: string, otp: string) {
+  async verifyDeliveryOtp(orderId: string, otp: string, userId: number) {
     const order = await this.OrderRepository.findOne({
       where: { order_id: orderId },
+      relations: ['driver', 'driver.user', 'customer'],
     });
 
     if (!order) {
       throw new Error('Order not found');
     }
 
+    if (!order.driver || !order.customer || order.driver.user?.id !== userId) {
+      throw new ForbiddenException('Order must have an assigned driver and customer');
+    }
+    if (order.payment_status !== PaymentStatus.SUCCESS) {
+      throw new BadRequestException('Payment must be confirmed before delivery');
+    }
     if (order.deliveryOtp !== otp) {
       throw new Error('Invalid OTP');
     }

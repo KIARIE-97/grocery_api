@@ -6,9 +6,10 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { Payment } from './entities/payment.entity';
 import { Order } from 'src/orders/entities/order.entity';
 import { User } from 'src/users/entities/user.entity';
+import { Driver } from 'src/drivers/entities/driver.entity';
 
 @Module({
-  imports: [DatabaseModule, TypeOrmModule.forFeature([Payment, Order, User])], // Add your entities here
+  imports: [DatabaseModule, TypeOrmModule.forFeature([Payment, Order, User, Driver])], // Add your entities here
   controllers: [PaymentController],
   providers: [PaymentService],
 })

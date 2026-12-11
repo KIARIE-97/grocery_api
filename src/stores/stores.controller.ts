@@ -64,8 +64,8 @@ export class StoresController {
     description:
       'Unauthorized access. You must be logged in to view store orders.',
   })
-  getOrdersForStore(@Param('id', ParseIntPipe) id: number) {
-    return this.storesService.getOrdersForStore(id);
+  getOrdersForStore(@Param('id', ParseIntPipe) id: number, @Req() req) {
+    return this.storesService.getOrdersForStore(id, req.user);
   }
 
   @Roles(Role.ADMIN, Role.STORE_OWNER)

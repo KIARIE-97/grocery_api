@@ -46,7 +46,7 @@ export class StoresService {
 
   async findOne(id: number) {
     return await this.storeRepository
-      .findOne({ where: { id }, relations: ['user', 'orders', 'products','products.categories', 'products.orders'] })
+      .findOne({ where: { id }, relations: ['user', 'location', 'orders', 'products','products.categories', 'products.orders'] })
       .then((store) => {
         if (!store) {
           throw new NotFoundException(`No store found with id ${id}😬`);
@@ -59,7 +59,19 @@ export class StoresService {
       });
   }
 
-  async getOrdersForStore(storeId: number) {
+  async getOrdersForStore(
+    storeId: number,
+    actor: { sub: number; role: Role },
+  ) {
+    const store = await this.storeRepository.findOne({
+      where: { id: storeId },
+      relations: ['user'],
+    });
+    if (!store) throw new NotFoundException('Store not found');
+    if (actor.role !== Role.ADMIN && store.user?.id !== actor.sub) {
+      throw new ForbiddenException('You can only view orders for your own store');
+    }
+
     // Find all orders that have at least one product from this store
     const orders = await this.storeRepository.manager
       .getRepository(Order)
@@ -67,7 +79,7 @@ export class StoresService {
       .leftJoinAndSelect('order.products', 'product')
       .leftJoinAndSelect('order.customer', 'customer')
       .leftJoinAndSelect('order.store', 'store')
-      .where('product.store = :storeId', { storeId })
+      .where('store.id = :storeId', { storeId })
       .getMany();
 
     return orders;
