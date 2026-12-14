@@ -128,6 +128,7 @@ export class ProductsService {
 
     return this.productRepository
       .createQueryBuilder('product')
+      .leftJoinAndSelect('product.store', 'store')
       .where('product.is_available = :available', { available: true })
       .andWhere('(product.stock IS NULL OR product.stock > 0)')
       .andWhere(
@@ -142,10 +143,29 @@ export class ProductsService {
       .getMany();
   }
   async getProductsByCategories(categories: string[]) {
+    if (!categories.length) return [];
+
     return this.productRepository
       .createQueryBuilder('product')
+      .leftJoinAndSelect('product.store', 'store')
       .leftJoinAndSelect('product.categories', 'category')
       .where('category.category_name IN (:...categories)', { categories })
+      .andWhere('product.is_available = :available', { available: true })
+      .andWhere('(product.stock IS NULL OR product.stock > 0)')
+      .distinct(true)
+      .orderBy('product.created_at', 'DESC')
+      .take(30)
+      .getMany();
+  }
+
+  async getAvailableProductsByIds(ids: number[]): Promise<Product[]> {
+    if (!ids.length) return [];
+    return this.productRepository
+      .createQueryBuilder('product')
+      .leftJoinAndSelect('product.store', 'store')
+      .where('product.id IN (:...ids)', { ids })
+      .andWhere('product.is_available = :available', { available: true })
+      .andWhere('(product.stock IS NULL OR product.stock > 0)')
       .getMany();
   }
 
