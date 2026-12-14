@@ -33,13 +33,13 @@ export class GeminiController {
     @Req() req: AuthenticatedRequest,
   ): Promise<GeminiResponseDto> {
     const userId = req.user?.sub;
-    return this.geminiService.generateText(userId, dto.prompt);
+    return this.geminiService.generateText(userId, dto.prompt, dto.history);
   }
 
   @Public()
   @Post('generate/guest')
-  async generateTextForGuest(@Body() body: { prompt: string }) {
-    return this.geminiService.generateText(null, body.prompt);
+  async generateTextForGuest(@Body() body: GenerateGeminiDto) {
+    return this.geminiService.generateText(null, body.prompt, body.history);
   }
 }
 

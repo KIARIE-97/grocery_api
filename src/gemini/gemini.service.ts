@@ -1,7 +1,9 @@
 import { GoogleGenAI } from '@google/genai';
 import { Injectable } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Order } from 'src/orders/entities/order.entity';
+import { OStatus, Order } from 'src/orders/entities/order.entity';
+import { PaymentStatus } from 'src/payment/entities/payment.entity';
 import { ProductsService } from 'src/products/products.service';
 import { User } from 'src/users/entities/user.entity';
 import { Repository } from 'typeorm';
@@ -9,7 +11,7 @@ import { GeminiResponseDto } from './dto/create-gemini.dto';
 
 @Injectable()
 export class GeminiService {
-  private genAI: GoogleGenAI;
+  private readonly genAI: GoogleGenAI | null;
 
   constructor(
     private readonly productService: ProductsService,
@@ -17,8 +19,10 @@ export class GeminiService {
     private readonly userRepository: Repository<User>,
     @InjectRepository(Order)
     private readonly orderRepository: Repository<Order>,
+    private readonly configService: ConfigService,
   ) {
-    this.genAI = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+    const apiKey = this.configService.get<string>('GEMINI_API_KEY');
+    this.genAI = apiKey ? new GoogleGenAI({ apiKey }) : null;
   }
 
   // --------------------------
@@ -31,11 +35,8 @@ export class GeminiService {
       Our store offers fresh produce, pantry staples, dairy, and household items.
       
       Key information:
-      - Store hours: 8am-9pm daily (hours may vary by store)
-      - Multiple stores from different owners available
-      - Delivery available for all orders
-      - Current promotions: 10% off organic produce this week (check store listings)
-      - New arrivals: Seasonal fruits, artisanal cheeses (availability varies by store)
+      - Product availability is checked against the live catalog.
+      - Do not invent prices, stock, promotions, store hours, or delivery promises.
       
       Your personality:
       - Always friendly and approachable
@@ -77,6 +78,7 @@ export class GeminiService {
   async generateText(
     userId: number | null,
     prompt: string,
+    history: Array<{ role: 'user' | 'assistant'; message: string }> = [],
   ): Promise<GeminiResponseDto> {
     try {
       // Basic input validation
@@ -92,17 +94,12 @@ export class GeminiService {
       }
       // For unauthenticated users
       if (!userId) {
-        const response = await this.genAI.models.generateContent({
-          model: 'gemini-2.5-flash',
-          contents: [
-            {
-              role: 'user',
-              parts: [{ text: this.getUnauthenticatedResponse(prompt) }],
-            },
-          ],
-        });
+        const response = await this.generateWithGemini(
+          this.getUnauthenticatedResponse(prompt),
+          history,
+        );
         return {
-          text: response.text ?? "I'd be happy to help with that!",
+          text: response ?? this.getGeminiUnavailableMessage(),
           products: [],
         };
       }
@@ -113,7 +110,7 @@ export class GeminiService {
       }
 
       if (this.isRestockQuestion(prompt)) {
-        return this.generateSmartSuggestionsResponse(userId);
+        return this.generateSmartSuggestionsResponse(userId, history);
       }
 
       if (this.isOrderRelatedPrompt(prompt)) {
@@ -127,7 +124,7 @@ export class GeminiService {
       }
 
       // Default handling for other queries
-      return this.handleGeneralRequest(userId, prompt);
+      return this.handleGeneralRequest(userId, prompt, history);
     } catch (error) {
       console.error('Error generating text:', error);
       return {
@@ -137,10 +134,44 @@ export class GeminiService {
     }
   }
 
+  private getGeminiUnavailableMessage(): string {
+    return this.genAI
+      ? 'The AI assistant is temporarily unavailable. I can still check live product availability; please try general questions again shortly.'
+      : 'I can check live product availability, but general AI chat is not configured yet. Please set GEMINI_API_KEY on the API server.';
+  }
+
+  private async generateWithGemini(
+    prompt: string,
+    history: Array<{ role: 'user' | 'assistant'; message: string }> = [],
+  ): Promise<string | null> {
+    if (!this.genAI) return null;
+
+    const previousTurns = history
+      .slice(-8)
+      .filter((turn) => turn.message?.trim())
+      .map((turn) => ({
+        role: turn.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: turn.message.slice(0, 2000) }],
+      }));
+    try {
+      const response = await this.genAI.models.generateContent({
+        model: 'gemini-3.5-flash-lite',
+        contents: [
+          ...previousTurns,
+          { role: 'user', parts: [{ text: prompt }] },
+        ],
+      });
+      return response.text ?? null;
+    } catch (error) {
+      console.error('Gemini request failed:', error);
+      return null;
+    }
+  }
+
   private isProductAvailabilityQuestion(prompt: string): boolean {
     return /\b(?:do you have|have you got|do you sell|do you stock|is there|are there|can i get|can i buy)\b/i.test(
       prompt,
-    ) || /\bavailable\??$/i.test(prompt.trim());
+    ) || /\b(?:in stock|available)\??$/i.test(prompt.trim());
   }
 
   private async handleProductAvailabilityQuestion(
@@ -148,7 +179,7 @@ export class GeminiService {
   ): Promise<GeminiResponseDto> {
     const query = prompt
       .replace(
-        /^(?:please\s+)?(?:do you have|have you got|do you sell|do you stock|is there|are there|can i get|can i buy)\s+(?:(?:any|a|an)\s+)?/i,
+        /^(?:please\s+)?(?:do you have|have you got|do you sell|do you stock|is there|is|are there|can i get|can i buy)\s+(?:(?:any|a|an)\s+)?/i,
         '',
       )
       .replace(/\s+(?:in stock|available)\s*\??$/i, '')
@@ -166,10 +197,13 @@ export class GeminiService {
     return {
       text: 'Yes, I found ' + products.length + ' available product' +
         (products.length === 1 ? '' : 's') + ' matching "' + query + '".',
-      products: products.map((product) => ({
+        products: products.map((product) => ({
         id: product.id,
         name: product.product_name,
         imageUrl: product.product_image,
+        price: Number(product.product_price),
+        size: product.size,
+        storeId: product.store?.id,
       })),
     };
   }
@@ -201,28 +235,41 @@ export class GeminiService {
     userId: number,
   ): Promise<GeminiResponseDto> {
     const preferences = await this.getUserPreferences(userId);
-    const products =
-      await this.productService.getProductsByCategories(preferences);
+    const orderedProductIds = new Set(
+      (await this.getUserPurchaseHistory(userId)).flatMap((order) =>
+        order.products?.map((product) => product.id) ?? [],
+      ),
+    );
+    const candidates = preferences.length
+      ? await this.productService.getProductsByCategories(preferences)
+      : [];
+    const products = candidates.filter((product) => !orderedProductIds.has(product.id));
 
     const preferenceText =
       preferences.length > 0
-        ? `Based on your order history, your top preferences are: ${preferences.join(', ')}.`
+        ? `Based on your order history, you often shop in ${preferences.join(', ')}. Here are some other in-stock items from those categories.`
         : "We're still learning your preferences. Keep shopping and we'll make better recommendations!";
 
     return {
-      text: preferenceText,
+      text: preferences.length && products.length === 0
+        ? `Your usual categories are ${preferences.join(', ')}, but I couldn't find new in-stock items there right now.`
+        : preferenceText,
       products: products.slice(0, 3).map((p) => ({
         id: p.id,
         name: p.product_name,
         imageUrl: p.product_image,
+        price: Number(p.product_price),
+        size: p.size,
+        storeId: p.store?.id,
       })),
     };
   }
 
   private async generateSmartSuggestionsResponse(
     userId: number,
+    history: Array<{ role: 'user' | 'assistant'; message: string }> = [],
   ): Promise<GeminiResponseDto> {
-    const orders = await this.getUserOrders(userId);
+    const orders = await this.getUserPurchaseHistory(userId);
     if (orders.length === 0) {
       return {
         text: "You haven't made any purchases yet. As you shop with us, I'll learn your habits and make smart suggestions!",
@@ -233,9 +280,20 @@ export class GeminiService {
     const { suggestions, frequentProducts } =
       await this.analyzePurchasePatterns(orders);
 
-    if (suggestions.length === 0) {
+    const availableFrequentProducts =
+      await this.productService.getAvailableProductsByIds(
+        frequentProducts.map((product) => product.id),
+      );
+    const availableNames = new Set(
+      availableFrequentProducts.map((product) => product.product_name),
+    );
+    const availableSuggestions = suggestions.filter((suggestion) =>
+      [...availableNames].some((name) => suggestion.includes(name)),
+    );
+
+    if (availableSuggestions.length === 0) {
       return {
-        text: "Your shopping looks up to date! Based on your usual purchases, you don't seem to need anything right now.",
+        text: "I couldn't find any of your frequently purchased items currently available to restock. You can ask me to check a product by name.",
         products: [],
       };
     }
@@ -244,7 +302,7 @@ export class GeminiService {
       ${this.getWebsiteContext()}
       
       User's purchase history analysis shows these items might need restocking:
-      ${suggestions.join('\n')}
+      ${availableSuggestions.join('\n')}
       
       Generate a friendly response that:
       1. Starts with a warm greeting
@@ -253,17 +311,17 @@ export class GeminiService {
       4. Ends with an encouraging note
     `;
 
-    const response = await this.genAI.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    });
+    const response = await this.generateWithGemini(prompt, history);
 
     return {
-      text: response.text ?? suggestions.slice(0, 3).join('\n'),
-      products: frequentProducts.slice(0, 3).map((p) => ({
+      text: response ?? availableSuggestions.slice(0, 3).join('\n'),
+      products: availableFrequentProducts.slice(0, 3).map((p) => ({
         id: p.id,
         name: p.product_name,
         imageUrl: p.product_image,
+        price: Number(p.product_price),
+        size: p.size,
+        storeId: p.store?.id,
       })),
     };
   }
@@ -273,15 +331,20 @@ export class GeminiService {
   private async handleGeneralRequest(
     userId: number,
     prompt: string,
+    history: Array<{ role: 'user' | 'assistant'; message: string }> = [],
   ): Promise<GeminiResponseDto> {
     const preferences = await this.getUserPreferences(userId);
-    const products =
-      await this.productService.getProductsByCategories(preferences);
+    const products = preferences.length
+      ? await this.productService.getProductsByCategories(preferences)
+      : [];
 
     const finalPrompt = `
     ${this.getWebsiteContext()}
     
     User preferences: ${preferences.join(', ') || 'No preferences yet'}
+    Live available products in those categories: ${products
+      .map((product) => `${product.product_name} (KSh ${product.product_price})`)
+      .join(', ') || 'None'}
     User question: ${prompt}
     
     Respond with a helpful answer. Only include specific product recommendations if:
@@ -289,14 +352,12 @@ export class GeminiService {
     2. You're suggesting alternatives
     3. They ask about availability
     Otherwise, just provide a helpful response without product details.
+    Never recommend or claim availability for a product not in the live available products list.
   `;
 
-    const response = await this.genAI.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: [{ role: 'user', parts: [{ text: finalPrompt }] }],
-    });
-
-    const responseText = response.text ?? 'Let me check that for you!';
+    const responseText =
+      (await this.generateWithGemini(finalPrompt, history)) ??
+      this.getGeminiUnavailableMessage();
 
     // Only return products if the response mentions specific items
     const shouldIncludeProducts = this.isProductRelatedResponse(responseText);
@@ -308,6 +369,9 @@ export class GeminiService {
             id: p.id,
             name: p.product_name,
             imageUrl: p.product_image,
+            price: Number(p.product_price),
+            size: p.size,
+            storeId: p.store?.id,
           }))
         : [],
     };
@@ -349,6 +413,22 @@ export class GeminiService {
     prompt: string,
   ): Promise<GeminiResponseDto> {
     const orders = await this.getUserOrders(userId);
+    // Generated order codes are `ORD` followed by six nanoid characters.
+    // The fixed suffix length prevents ordinary words like "order" from
+    // being mistaken for a code.
+    const requestedOrderId = prompt
+      .match(/\bORD[A-Z0-9]{6}\b/i)?.[0]
+      .toUpperCase();
+    const matchedOrder = requestedOrderId
+      ? orders.find((order) => order.order_id?.toUpperCase() === requestedOrderId)
+      : undefined;
+
+    if (requestedOrderId && !matchedOrder) {
+      return {
+        text: `I couldn't find order ${requestedOrderId} among your five most recent orders. Please check the code or view your orders for the latest details.`,
+        products: [],
+      };
+    }
 
     if (orders.length === 0) {
       return {
@@ -357,52 +437,48 @@ export class GeminiService {
       };
     }
 
-    const lastOrder = orders[0];
+    if (this.isAskingForMultipleOrders(prompt)) {
+      const summaries = orders.map((order) => {
+        const date = new Date(order.created_at).toLocaleDateString('en-KE', {
+          timeZone: 'Africa/Nairobi',
+        });
+        return `${order.order_id} — ${date}, ${order.status.replace(/_/g, ' ')}, payment ${order.payment_status}`;
+      });
+      return {
+        text: `Here are your ${orders.length} most recent orders: ${summaries.join('; ')}.`,
+        products: [],
+      };
+    }
+
+    const lastOrder = matchedOrder ?? orders[0];
     const products =
       lastOrder.products?.map((p) => ({
         id: p.id,
         name: p.product_name,
         imageUrl: p.product_image,
+        price: Number(p.product_price),
+        size: p.size,
+        storeId: p.store?.id,
       })) || [];
 
-    const orderDate = new Date(lastOrder.created_at).toLocaleDateString();
+    const orderDate = new Date(lastOrder.created_at).toLocaleDateString('en-KE', {
+      timeZone: 'Africa/Nairobi',
+    });
     const productNames = products.map((p) => p.name).join(', ');
-
-    let responseText = '';
     if (this.isAskingForOrderStatus(prompt)) {
-      responseText = `Hello there! 😊 Your most recent order from ${orderDate} is being processed. `;
-    } else if (this.isAskingForLastOrderProducts(prompt)) {
-      responseText = `Here are the items from your last order on ${orderDate}: `;
-    } else {
-      // Generic order response
-      responseText = `Regarding your order from ${orderDate}: `;
+      return {
+        text: `Order ${lastOrder.order_id} from ${orderDate} is ${lastOrder.status.replace(/_/g, ' ')}. Payment is ${lastOrder.payment_status}.`,
+        products: [],
+      };
     }
 
-    // Generate AI response with context
-    const aiPrompt = `
-    ${this.getWebsiteContext()}
-    
-    User's last order details:
-    - Date: ${orderDate}
-    - Products: ${productNames}
-    
-    User question: ${prompt}
-    
-    Please respond:
-    1. Start with a friendly greeting
-    2. Answer the specific question
-    3. Mention the products from their last order
-    4. Keep it concise (1-2 sentences)
-  `;
-
-    const aiResponse = await this.genAI.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: [{ role: 'user', parts: [{ text: aiPrompt }] }],
-    });
-
     return {
-      text: aiResponse.text ?? responseText,
-      products: products.slice(0, 3), // Return max 3 products for display
+      text: this.isAskingForLastOrderProducts(prompt)
+        ? `Order ${lastOrder.order_id} from ${orderDate} included: ${productNames || 'no product details are available'}.`
+        : `Order ${lastOrder.order_id} from ${orderDate} is ${lastOrder.status.replace(/_/g, ' ')} and its payment is ${lastOrder.payment_status}.`,
+      products: this.isAskingForLastOrderProducts(prompt)
+        ? products.slice(0, 3)
+        : [],
     };
   }
 
@@ -420,6 +496,12 @@ export class GeminiService {
       'what products',
     ];
     return keywords.some((k) => prompt.toLowerCase().includes(k));
+  }
+
+  private isAskingForMultipleOrders(prompt: string): boolean {
+    return /\b(?:my orders|all (?:my )?orders|order history|recent orders|orders in general)\b/i.test(
+      prompt,
+    );
   }
   // --------------------------
   // AUTHENTICATED USER METHODS
@@ -468,7 +550,13 @@ export class GeminiService {
 
       const categoryCount: Record<string, number> = {};
 
-      user.orders?.forEach((order) => {
+      user.orders
+        ?.filter(
+          (order) =>
+            order.payment_status === PaymentStatus.SUCCESS ||
+            order.status === OStatus.DELIVERED,
+        )
+        .forEach((order) => {
         order.products?.forEach((product) => {
           product.categories?.forEach((category) => {
             if (category?.category_name) {
@@ -491,7 +579,7 @@ export class GeminiService {
     try {
       return await this.orderRepository.find({
         where: { customer: { id: userId } },
-        relations: ['products', 'products.categories'],
+        relations: ['products', 'products.categories', 'products.store'],
         order: { created_at: 'DESC' },
         take: 5,
       });
@@ -501,11 +589,28 @@ export class GeminiService {
     }
   }
 
+  async getUserPurchaseHistory(userId: number): Promise<Order[]> {
+    try {
+      return await this.orderRepository.find({
+        where: [
+          { customer: { id: userId }, payment_status: PaymentStatus.SUCCESS },
+          { customer: { id: userId }, status: OStatus.DELIVERED },
+        ],
+        relations: ['products', 'products.categories', 'products.store'],
+        order: { created_at: 'DESC' },
+        take: 10,
+      });
+    } catch (error) {
+      console.error('Error getting completed purchase history:', error);
+      return [];
+    }
+  }
+
   async generateSmartShoppingList(
     userId: number,
   ): Promise<{ suggestions: string[]; products: any[] }> {
     try {
-      const orders = await this.getUserOrders(userId);
+      const orders = await this.getUserPurchaseHistory(userId);
       if (orders.length === 0) {
         return {
           suggestions: ['Start shopping to get personalized suggestions!'],
@@ -514,9 +619,19 @@ export class GeminiService {
       }
 
       const { frequentProducts } = await this.analyzePurchasePatterns(orders);
-      const productNames = frequentProducts
+      const availableProducts = await this.productService.getAvailableProductsByIds(
+        frequentProducts.map((product) => product.id),
+      );
+      const productNames = availableProducts
         .map((p) => p.product_name)
         .join(', ');
+
+      if (!availableProducts.length) {
+        return {
+          suggestions: ['Your frequently purchased items are not currently in stock.'],
+          products: [],
+        };
+      }
 
       const prompt = `
         ${this.getWebsiteContext()}
@@ -530,17 +645,14 @@ export class GeminiService {
         3. A reminder that they can always modify the list
       `;
 
-      const response = await this.genAI.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      });
+      const response = await this.generateWithGemini(prompt);
 
       return {
         suggestions: [
-          response.text ?? 'Here are your regularly purchased items:',
+          response ?? 'Here are your regularly purchased items:',
           'Would you like to add any of these to your cart?',
         ],
-        products: frequentProducts,
+        products: availableProducts,
       };
     } catch (error) {
       console.error('Error generating smart list:', error);
